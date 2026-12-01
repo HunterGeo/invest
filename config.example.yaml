@@ -1,0 +1,124 @@
+# coinbot configuration. Copy to config.yaml and edit.
+#   cp config.example.yaml config.yaml
+#
+# mode: paper = simulated fills on live Coincheck prices (safe default)
+#       live  = REAL orders; also requires `coinbot live --live` and API keys in .env
+mode: paper
+exchange: coincheck
+
+# What the bot manages. Everything else in your account is left alone.
+#   capital_jpy    : JPY cash the bot may use
+#   capital_assets : coins the bot takes over as they are (in kind) on its FIRST start.
+#                    Each sleeve gets its share of them and immediately sells whatever its
+#                    strategy does not want to hold right now (in live mode: a real sale).
+# Example below: an account that is fully in BTC (~¥300k) and gets no new cash.
+# Put your exact BTC amount here (Coincheck app -> 資産). To keep part of your BTC as an
+# untouched long-term holding, enter only the part the bot may trade.
+# Coincheck minimum order is 0.001 BTC (~¥10,000) / 0.01 ETH / 0.01 SOL / 1 XRP and ¥500,
+# so ~¥300k is about the smallest size at which 5 sleeves still trade like their backtests.
+capital_jpy: 0
+capital_assets:
+  btc: 0.0315
+poll_seconds: 20
+
+# Half conservative, half aggressive.
+style_allocation:
+  conservative: 0.5
+  aggressive: 0.5
+
+risk:
+  max_portfolio_drawdown: 0.30          # kill switch: flatten everything + halt (manual reset)
+  conservative_sleeve_max_drawdown: 0.15
+  aggressive_sleeve_max_drawdown: 0.45  # aggressive strategies were designed for MaxDD <= ~45%
+  sleeve_pause_hours: 72                # a breached sleeve sits out this long, then restarts
+  daily_loss_limit: 0.08                # no new buys for the rest of the UTC day
+  max_symbol_exposure: 1.0
+  max_order_jpy: 500000                 # sanity cap per exchange order
+  max_price_deviation: 0.02             # refuse limit prices >2% away from last trade
+
+execution:
+  order_type: limit                     # marketable limit (taker, 0% fee on BTC/ETH/XRP/SOL)
+  limit_offset_bps: 10                  # limit = ask + 0.10% (buy) / bid - 0.10% (sell)
+  order_timeout_seconds: 60
+  min_rebalance_weight: 0.05
+
+# Backtest cost model (Coincheck fees are currently 0% on BTC/ETH/XRP/SOL; slippage covers the spread)
+costs:
+  taker_fee: 0.0
+  slippage_bps: 5
+  per_symbol_taker_fee: {}
+
+strategies:
+  # Parameters were chosen by walk-forward tests on data before 2024-07 and then checked
+  # once on 2024-07 → 2026-12 (see reports/tuning_*.md). Weights are relative within a style.
+
+  # ---------------- conservative (稳健派, 50%) ----------------
+  - id: cons_trend_fast            # 4h multi-speed trend ensemble, vol-targeted
+    name: trend_fast
+    style: conservative
+    weight: 0.4
+    symbols: [btc_jpy, eth_jpy]
+    timeframe: 4h
+    params: {base_n: 30, target_vol: 0.4, vol_lookback: 180, atr_mult: 6.0, max_weight: 1.0, cooldown: 3}
+
+  - id: cons_trend_slow            # 1d slower trend ensemble
+    name: trend_slow
+    style: conservative
+    weight: 0.3
+    symbols: [btc_jpy, eth_jpy]
+    timeframe: 1d
+    params: {base_n: 15, target_vol: 0.4, vol_lookback: 30, atr_mult: 6.0, max_weight: 1.0, cooldown: 3}
+
+  - id: cons_dip_buy               # buys deep dips only inside an uptrend; low correlation to trend
+    # Off at ~¥300k: its ¥45k slice is too small for its staged buys (each BTC order must be
+    # >= 0.001 BTC ≈ ¥10k), which halved its Sharpe in the pre-2024-07 test. Its capital goes
+    # to the two trend sleeves (4:3). Turn it back on with ~¥600k+.
+    enabled: false
+    name: dip_buy
+    style: conservative
+    weight: 0.3
+    symbols: [btc_jpy, eth_jpy]
+    timeframe: 4h
+    params: {ema_n: 12, dip_z: 1.5, rung_z: 0.75, max_hold: 42, stop_atr: 6.0, regime_days: 100, max_weight: 0.5}
+
+  # ---------------- aggressive (激进派, 50%) ----------------
+  - id: aggr_donchian_btc          # 4h breakout with pyramiding, wide chandelier stop
+    name: donchian_breakout
+    style: aggressive
+    weight: 1.0
+    symbols: [btc_jpy]
+    timeframe: 4h
+    params: {entry_n: 30, exit_n: 20, trend_n: 180, adx_min: 0.0, atr_n: 20, atr_mult: 7.0, target_vol: 0.0, pyramid: 2}
+
+  - id: aggr_volbreak_btc          # 1h volatility breakout; weakest in the 2024-26 holdout
+    name: vol_breakout
+    style: aggressive
+    weight: 1.0
+    symbols: [btc_jpy]
+    timeframe: 1h
+    params: {k: 0.8, session_offset_hours: 9, trend_sessions: 5, stop_k: 2.0, target_risk: 0.0, hold_k: -0.5, max_weight: 0.0}
+
+  - id: aggr_rotation              # 1d rotation into the 2 strongest coins; cash when BTC < 100d avg
+    name: momentum_rotation
+    style: aggressive
+    weight: 1.0
+    symbols: [btc_jpy, eth_jpy, xrp_jpy, sol_jpy]   # btc_jpy first: it is the market-regime proxy
+    timeframe: 1d
+    params: {lookback: 14, vol_adjust: false, trend_n: 50, top_k: 2, rebalance_bars: 3, switch_margin: 0.05, atr_mult: 6.0, regime_n: 100}
+
+  - id: aggr_fast_rotation         # 4h rotation into the single strongest of BTC/ETH/XRP; cash when BTC < its 30-day average
+    # Tested 2026-12 (reports/tuning_short_term.md): walk-forward before 2024-07, then 2024-07 → 2026-12.
+    # ~2-3 round trips a month. OFF by default: enabling it adds a sleeve, so the paper state must be reset.
+    enabled: false
+    name: momentum_rotation
+    style: aggressive
+    weight: 1.0
+    symbols: [btc_jpy, eth_jpy, xrp_jpy]            # SOL left out: no SOL data existed in the tuning period
+    timeframe: 4h
+    params: {lookback: 18, vol_adjust: false, trend_n: 50, top_k: 1, rebalance_bars: 1, switch_margin: 0.05, atr_mult: 6.0, regime_n: 180}
+
+# Optional: Discord or Slack incoming-webhook URL for fills / risk alerts
+notify_webhook_url: null
+state_dir: state
+data_dir: data/cache
+log_dir: logs
